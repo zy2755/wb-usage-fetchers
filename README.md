@@ -148,7 +148,7 @@ exe 会**把自己再拉起一遍**（内部命令 `--run <模块>`）当独立�
 
 📌 发 Releases 时注意：GitHub 会**把非 ASCII 的附件名改成 `default.exe`**
 （`gh release upload` 和 REST 接口都一样）。所以本仓库的 Release 附件叫
-`CreditsViewer-v1.0.1.exe` 这种 ASCII 名，本地构建产物仍是 `dist\积分台.exe`，
+`CreditsViewer-v1.0.2.exe` 这种 ASCII 名，本地构建产物仍是 `dist\积分台.exe`，
 两者只是文件名不同。
 
 ### 页面里有什么
