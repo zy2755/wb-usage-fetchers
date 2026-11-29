@@ -23,9 +23,57 @@ import json
 import glob
 import os
 import re
+import time
 import sqlite3
 import collections
 from datetime import datetime
+
+
+def write_atomic(path, text, retries=6):
+    """原子写：先写同目录的 .tmp，再 os.replace 换名。
+
+    直接 open(path, "w") 是「先截断再写」—— 页面恰好在这几百毫秒里 reload，
+    会读到半截 JS（`window.WB_USAGE = {"records":[`）并当成语法错误，整个看板
+    白屏。os.replace 在同一分区是原子的：读者要么拿到旧文件，要么拿到完整的
+    新文件，不存在中间态。
+
+    Windows 上被杀软 / 搜索索引短暂占用时 replace 会抛 PermissionError，退避
+    重试几次，别把一次瞬时占用变成整轮采集失败。
+    """
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except BaseException:
+        try:
+            os.unlink(tmp)          # 自己都没写完，别留垃圾
+        except OSError:
+            pass
+        raise
+
+    for i in range(retries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            # Windows：目标正被读者打开（浏览器 / server.py 正在读这个文件）。
+            # CPython 的 open 不带 FILE_SHARE_DELETE，此刻换名会被拒；读者读完
+            # 就会放开，退避等一下即可。
+            if i == retries - 1:
+                break
+            time.sleep(0.1 * (i + 1))
+        except OSError:
+            break
+
+    # 重试用尽还是换不了名（被长期占用 / 权限异常）。宁可直接覆盖写把手上的数据
+    # 落下去，也不要整轮采集失败 —— 最坏只是退回改造前的行为（理论上仍可能被读
+    # 到半截），但不会让看板只剩 stale 数据。
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
 
 HOME = os.path.expanduser("~")
 WB = os.path.join(HOME, ".workbuddy")
@@ -436,11 +484,9 @@ payload = {
     },
 }
 
-with open(OUT, "w", encoding="utf-8") as fh:
-    fh.write("// 由 workbuddy_fetch.py 自动生成，数据来自本机 WorkBuddy 真实使用记录\n")
-    fh.write("window.WB_USAGE = ")
-    json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
-    fh.write(";\n")
+write_atomic(OUT, "// 由 workbuddy_fetch.py 自动生成，数据来自本机 WorkBuddy 真实使用记录\n"
+                  "window.WB_USAGE = " +
+                  json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + ";\n")
 
 print("已生成:", OUT)
 print("记录数: %d | 会话数: %d | 积分: %s" % (len(records), payload["summary"]["sessions"], total_credit))

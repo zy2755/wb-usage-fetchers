@@ -51,7 +51,56 @@ import hashlib
 import argparse
 import urllib.request
 import urllib.error
+import time
 from datetime import datetime
+
+
+def write_atomic(path, text, retries=6):
+    """原子写：先写同目录的 .tmp，再 os.replace 换名。
+
+    直接 open(path, "w") 是「先截断再写」—— 页面恰好在这几百毫秒里 reload，
+    会读到半截 JS（`window.TRAE_USAGE = {"records":[`）并当成语法错误，整个
+    看板白屏。os.replace 在同一分区是原子的：读者要么拿到旧文件，要么拿到
+    完整的新文件，不存在中间态。
+
+    Windows 上被杀软 / 搜索索引短暂占用时 replace 会抛 PermissionError，退避
+    重试几次，别把一次瞬时占用变成整轮采集失败。
+    """
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as fh:
+            fh.write(text)
+    except BaseException:
+        try:
+            os.unlink(tmp)          # 自己都没写完，别留垃圾
+        except OSError:
+            pass
+        raise
+
+    for i in range(retries):
+        try:
+            os.replace(tmp, path)
+            return
+        except PermissionError:
+            # Windows：目标正被读者打开（浏览器 / server.py 正在读这个文件）。
+            # CPython 的 open 不带 FILE_SHARE_DELETE，此刻换名会被拒；读者读完
+            # 就会放开，退避等一下即可。
+            if i == retries - 1:
+                break
+            time.sleep(0.1 * (i + 1))
+        except OSError:
+            break
+
+    # 重试用尽还是换不了名（被长期占用 / 权限异常）。宁可直接覆盖写把手上的数据
+    # 落下去，也不要整轮采集失败 —— 最坏只是退回改造前的行为（理论上仍可能被读
+    # 到半截），但不会让看板只剩 stale 数据。
+    with open(path, "w", encoding="utf-8") as fh:
+        fh.write(text)
+    try:
+        os.unlink(tmp)
+    except OSError:
+        pass
+
 
 # ---------------------------------------------------------------- 配置
 # 明确兜底的目录（自动发现之外的保底项；不存在会被跳过）
@@ -1009,15 +1058,14 @@ def main():
         print("[×]", err)
         return 1
 
-    with open(OUT_JS, "w", encoding="utf-8") as fh:
-        fh.write("// 由 trae_fetch.py 自动生成（数据来自 Trae 官方用量接口）\n")
-        fh.write("window.TRAE_USAGE = ")
-        json.dump(payload, fh, ensure_ascii=False, separators=(",", ":"))
-        fh.write(";\n")
+    write_atomic(OUT_JS,
+                 "// 由 trae_fetch.py 自动生成（数据来自 Trae 官方用量接口）\n"
+                 "window.TRAE_USAGE = " +
+                 json.dumps(payload, ensure_ascii=False, separators=(",", ":")) + ";\n")
 
     if args.json:
-        json.dump(payload, open(args.json, "w", encoding="utf-8"),
-                  ensure_ascii=False, indent=2)
+        # 别写成 json.dump(payload, open(...))：句柄不会关，Windows 上会锁住文件
+        write_atomic(args.json, json.dumps(payload, ensure_ascii=False, indent=2))
 
     s = payload["summary"]
     q = payload["quota"]
