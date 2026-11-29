@@ -153,6 +153,12 @@ def script_env():
     return env
 
 
+# 刷新锁：ThreadingHTTPServer 会给每个请求开新线程，连点两次「刷新」就会有两个
+# 进程同时跑抓取、同时写同一份 *-data.js（写出来的可能是两份内容交错的文件）。
+# 抢不到锁直接回 409，让后来的一次立刻失败，而不是排队堆 subprocess。
+_REFRESH_LOCK = threading.Lock()
+
+
 def run_refresh():
     """依次重跑三个脚本。一家失败不影响另外两家，结果原样回给前端。"""
     results = []
@@ -229,11 +235,19 @@ class Handler(SimpleHTTPRequestHandler):
 
     def send_json(self, obj, code=200):
         raw = json.dumps(obj, ensure_ascii=False).encode("utf-8")
-        self.send_response(code)
-        self.send_header("Content-Type", "application/json; charset=utf-8")
-        self.send_header("Content-Length", str(len(raw)))
-        self.end_headers()
-        self.wfile.write(raw)
+        try:
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+        except ConnectionError:
+            # 刷新一次要跑几十秒，这期间用户很可能已经关掉页面或按了 F5，连接被
+            # 客户端掐断。Windows 上表现为 10053（本机中止）/ 10054（对端重置），
+            # POSIX 上是 EPIPE —— 三者都是 ConnectionError 的子类，一起兜住。
+            # 这不是服务端错误：任务其实已经跑完，只是没人接了。吞掉即可，
+            # 否则控制台会刷一大段 traceback，看着像崩了。
+            pass
 
     def do_GET(self):
         path = urlparse(self.path).path
@@ -257,11 +271,18 @@ class Handler(SimpleHTTPRequestHandler):
             return self.send_json({"ok": False, "error": "未知接口"}, 404)
         if not ALLOW_REFRESH:
             return self.send_json({"ok": False, "error": "本服务以 --no-refresh 启动，刷新已禁用"}, 403)
+        if not _REFRESH_LOCK.acquire(blocking=False):
+            return self.send_json(
+                {"ok": False,
+                 "error": "上一次刷新还在跑（同时只允许一个，避免两套脚本同时写同一份 data.js）"},
+                409)
         print("\n[刷新] 开始重跑三个抓取脚本 …")
         try:
             return self.send_json(run_refresh())
         except Exception as e:
             return self.send_json({"ok": False, "error": str(e)}, 500)
+        finally:
+            _REFRESH_LOCK.release()
 
 
 def main():
