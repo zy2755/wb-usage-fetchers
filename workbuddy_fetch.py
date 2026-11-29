@@ -23,9 +23,11 @@ import json
 import glob
 import os
 import re
+import sys
 import time
 import sqlite3
 import collections
+import urllib.parse
 from datetime import datetime
 
 
@@ -240,39 +242,64 @@ credit = {}          # conversationRequestId -> 积分
 ctx_used = {}        # sessionId -> 上下文占用 token
 ctx_size = {}        # sessionId -> 上下文窗口大小
 
+def open_ledger_readonly(db_path, timeout=5.0):
+    """以只读方式打开积分账本库；打不开才退回旧的读写方式。
+
+    这个库是 WorkBuddy 桌面端自己的（它正在往里写），我们只是路过的客人：
+    `mode=ro` 保证任何情况下都改不动它的账，也不会在我们手里做 checkpoint。
+
+    实测（SQLite 3.x / WAL 库）两条注意：
+    1. 只读连接仍会在库旁边留下 `-shm`（32KB）和 0 字节的 `-wal` —— 它没有写权限
+       去做 checkpoint 回收，所以关连接时删不掉。客户端下次启动会正常复用它，
+       不用管；**更不要去替它删**，客户端正跑时那是它的锁表和 WAL 索引，删了就炸。
+    2. 只读打不开的情形确实存在（有热日志要回滚、目录权限特殊、旧版本 SQLite
+       在 WAL 下必须有可写 `-shm`）。所以失败时**降级为普通读写打开**：
+       少一层自动保护可以接受，打不开库让看板空一片不可接受。
+    """
+    abs_path = os.path.abspath(db_path).replace("\\", "/")
+    uri = "file:%s?mode=ro" % urllib.parse.quote(abs_path, safe="/:")
+    try:
+        return sqlite3.connect(uri, uri=True, timeout=timeout)
+    except sqlite3.Error as e:
+        print("  ! 账本只读打开失败（%s），退回读写模式" % e, file=sys.stderr)
+        return sqlite3.connect(db_path, timeout=timeout)
+
+
 if os.path.exists(DB):
-    con = sqlite3.connect(DB)
-    con.row_factory = sqlite3.Row
-    for r in con.execute(
-        "select id,cwd,title,custom_title,created_at,last_activity_at,"
-        "model,source_mode,mode,is_playground,is_background_automation from sessions"
-    ):
-        d = dict(r)
-        sess_meta[d["id"]] = {
-            "title": d["custom_title"] or d["title"] or "未命名会话",
-            "cwd": d["cwd"] or "",
-            "project": proj_label(d["cwd"]),
-            "created_at": d["created_at"],
-            "last_activity_at": d["last_activity_at"] or d["created_at"],
-            "model": d["model"],
-            "mode": d["mode"] or d["source_mode"] or "craft",
-            "kind": (
-                "定时任务" if d["is_background_automation"]
-                else ("临时会话" if d["is_playground"] else "常规会话")
-            ),
-        }
-    for sid, used, size, cj in con.execute(
-        "select session_id, used, size, credit_json from session_usage"
-    ):
-        ctx_used[sid] = used
-        ctx_size[sid] = size
-        if cj:
-            try:
-                for k, v in json.loads(cj).items():
-                    credit[k] = credit.get(k, 0.0) + float(v)
-            except Exception:
-                pass
-    con.close()
+    con = open_ledger_readonly(DB)
+    try:
+        con.row_factory = sqlite3.Row
+        for r in con.execute(
+            "select id,cwd,title,custom_title,created_at,last_activity_at,"
+            "model,source_mode,mode,is_playground,is_background_automation from sessions"
+        ):
+            d = dict(r)
+            sess_meta[d["id"]] = {
+                "title": d["custom_title"] or d["title"] or "未命名会话",
+                "cwd": d["cwd"] or "",
+                "project": proj_label(d["cwd"]),
+                "created_at": d["created_at"],
+                "last_activity_at": d["last_activity_at"] or d["created_at"],
+                "model": d["model"],
+                "mode": d["mode"] or d["source_mode"] or "craft",
+                "kind": (
+                    "定时任务" if d["is_background_automation"]
+                    else ("临时会话" if d["is_playground"] else "常规会话")
+                ),
+            }
+        for sid, used, size, cj in con.execute(
+            "select session_id, used, size, credit_json from session_usage"
+        ):
+            ctx_used[sid] = used
+            ctx_size[sid] = size
+            if cj:
+                try:
+                    for k, v in json.loads(cj).items():
+                        credit[k] = credit.get(k, 0.0) + float(v)
+                except Exception:
+                    pass
+    finally:
+        con.close()
 
 # --------------------------------------- 1b. 积分兜底源：会话转录（旧日志法已退休）
 # 旧做法：扫 ~/.workbuddy/logs/**/*.log 里的
@@ -304,81 +331,85 @@ tr_usage = {}        # sessionId -> 是否出现过模型用量（过滤掉无�
 tr_sub = {}          # sessionId -> 父会话 id（转录位于 <父>/subagents/ 时）
 
 for path in glob.glob(PROJ_GLOB, recursive=True):
+    # 句柄交给 with：原来 open() 之后靠循环末尾 fh.close() 收尾，
+    # 循环体里抛一次异常就轮不到它执行 —— 眼下 CPython 靠引用计数还能在帧销毁时
+    # 顺手关掉，但那是「运气」，非 CPython 实现和日后把这段挪进函数都会变成真泄漏。
+    # 改成 with 后关闭与作用域绑定，不看 GC 脸色。
     try:
-        fh = open(path, encoding="utf-8")
-    except Exception:
+        with open(path, encoding="utf-8") as fh:
+            for line in fh:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    d = json.loads(line)
+                except Exception:
+                    continue
+
+                ts = d.get("timestamp")
+                sid = d.get("sessionId") or "unknown"
+
+                # ---- 标记：这条转录来自某个主会话派生的子代理目录，名字该带上父会话
+                if "/subagents/" in path.replace("\\", "/") and sid not in tr_sub:
+                    parent = os.path.basename(os.path.dirname(os.path.dirname(path.replace("\\", "/"))))
+                    tr_sub[sid] = parent
+
+                # ---- 兜底素材 1：cwd（转录里每行都可能带，取到就用）
+                cwd = d.get("cwd")
+                if cwd and sid not in tr_cwd:
+                    tr_cwd[sid] = cwd
+
+                # ---- 兜底素材 2：第一句真实提问（只认标了 role=user 的 message）
+                # 只取最早 timestamp 的那条，避免被后续追问覆盖
+                if d.get("type") == "message" and d.get("role") == "user" and sid not in tr_title:
+                    parts = d.get("content")
+                    if isinstance(parts, list):
+                        for c in parts:
+                            if not isinstance(c, dict):
+                                continue
+                            q = clean_prompt(c.get("text"))
+                            if q:
+                                tr_title[sid] = q
+                                tr_title_ts[sid] = ts or 0
+                                break
+
+                pd = d.get("providerData") or {}
+                u = pd.get("usage")
+                if not u:
+                    continue
+
+                tr_usage[sid] = True
+                rid = pd.get("conversationRequestId") or pd.get("traceId")
+                if not rid:
+                    dt = ts_to_dt(ts)
+                    rid = "%s|%s" % (sid, dt.strftime("%Y%m%d%H%M") if dt else "na")
+
+                g = groups[rid]
+                g["requestId"] = rid
+                g["sessionId"] = sid
+                g["model"] = norm_model(pd.get("model"), pd.get("requestModelName"))
+                if ts and (g["ts"] is None or ts < g["ts"]):
+                    g["ts"] = ts
+
+                # 逐次调用积分：rawUsage.credit 是服务端这一笔模型调用实际扣的分。
+                # 同一轮里工具循环会调用模型多次，累加起来才是这一轮的积分。
+                # 老版本（9 月 hy3/hy4-preview）这个字段全为 0，保持 0 即可。
+                ru = pd.get("rawUsage") or {}
+                c = ru.get("credit") if isinstance(ru, dict) else None
+                if isinstance(c, (int, float)) and c > 0:
+                    g["creditTranscript"] += float(c)
+
+                itd = u.get("inputTokensDetails") or [{}]
+                otd = u.get("outputTokensDetails") or [{}]
+                g["inputTokens"] += u.get("inputTokens") or 0
+                g["outputTokens"] += u.get("outputTokens") or 0
+                g["totalTokens"] += u.get("totalTokens") or 0
+                g["cachedTokens"] += itd[0].get("cached_tokens", 0) or 0
+                g["reasoningTokens"] += otd[0].get("reasoning_tokens", 0) or 0
+                g["calls"] += 1
+    except OSError:
+        # 扫的途中文件被客户端删/改名（会话被清理）很常见，跳过即可
         continue
-    for line in fh:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            d = json.loads(line)
-        except Exception:
-            continue
-
-        ts = d.get("timestamp")
-        sid = d.get("sessionId") or "unknown"
-
-        # ---- 标记：这条转录来自某个主会话派生的子代理目录，名字该带上父会话
-        if "/subagents/" in path.replace("\\", "/") and sid not in tr_sub:
-            parent = os.path.basename(os.path.dirname(os.path.dirname(path.replace("\\", "/"))))
-            tr_sub[sid] = parent
-
-        # ---- 兜底素材 1：cwd（转录里每行都可能带，取到就用）
-        cwd = d.get("cwd")
-        if cwd and sid not in tr_cwd:
-            tr_cwd[sid] = cwd
-
-        # ---- 兜底素材 2：第一句真实提问（只认标了 role=user 的 message）
-        # 只取最早 timestamp 的那条，避免被后续追问覆盖
-        if d.get("type") == "message" and d.get("role") == "user" and sid not in tr_title:
-            parts = d.get("content")
-            if isinstance(parts, list):
-                for c in parts:
-                    if not isinstance(c, dict):
-                        continue
-                    q = clean_prompt(c.get("text"))
-                    if q:
-                        tr_title[sid] = q
-                        tr_title_ts[sid] = ts or 0
-                        break
-
-        pd = d.get("providerData") or {}
-        u = pd.get("usage")
-        if not u:
-            continue
-
-        tr_usage[sid] = True
-        rid = pd.get("conversationRequestId") or pd.get("traceId")
-        if not rid:
-            dt = ts_to_dt(ts)
-            rid = "%s|%s" % (sid, dt.strftime("%Y%m%d%H%M") if dt else "na")
-
-        g = groups[rid]
-        g["requestId"] = rid
-        g["sessionId"] = sid
-        g["model"] = norm_model(pd.get("model"), pd.get("requestModelName"))
-        if ts and (g["ts"] is None or ts < g["ts"]):
-            g["ts"] = ts
-
-        # 逐次调用积分：rawUsage.credit 是服务端这一笔模型调用实际扣的分。
-        # 同一轮里工具循环会调用模型多次，累加起来才是这一轮的积分。
-        # 老版本（9 月 hy3/hy4-preview）这个字段全为 0，保持 0 即可。
-        ru = pd.get("rawUsage") or {}
-        c = ru.get("credit") if isinstance(ru, dict) else None
-        if isinstance(c, (int, float)) and c > 0:
-            g["creditTranscript"] += float(c)
-
-        itd = u.get("inputTokensDetails") or [{}]
-        otd = u.get("outputTokensDetails") or [{}]
-        g["inputTokens"] += u.get("inputTokens") or 0
-        g["outputTokens"] += u.get("outputTokens") or 0
-        g["totalTokens"] += u.get("totalTokens") or 0
-        g["cachedTokens"] += itd[0].get("cached_tokens", 0) or 0
-        g["reasoningTokens"] += otd[0].get("reasoning_tokens", 0) or 0
-        g["calls"] += 1
-    fh.close()
 
 # ---------------------------------------------------------------- 3. 逐条展开
 records = []
